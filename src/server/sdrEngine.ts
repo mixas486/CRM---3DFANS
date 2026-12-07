@@ -1,6 +1,4 @@
 import { adminDb } from "./firebase-admin";
-import { serverDb } from "./firebase";
-import { doc, getDoc, serverTimestamp, collection, query, where, orderBy, limit, getDocs, setDoc } from "firebase/firestore";
 import { FieldValue } from "firebase-admin/firestore";
 import { randomBetween, sleep } from "../utils/time";
 import { generateAIResponse, generateAIAudio, generateElevenLabsAudio, analyzeImageForSDR } from "./aiProviders";
@@ -32,22 +30,22 @@ export const runSDR = async (chatId: string, _triggerMsgId?: string, mediaType?:
     }
 
     logger.info(TAG, `[START] Processing Chat: ${chatId} | Argument mediaType: ${mediaType}`);
-    const chatRef = doc(serverDb, 'chats', chatId);
-    const systemConfigRef = doc(serverDb, 'system', 'system');
+    const chatRef = adminDb.collection('chats').doc(chatId);
+    const systemConfigRef = adminDb.collection('system').doc('system');
     
     try {
         const [chatSnap, systemSnap] = await Promise.all([
-            getDoc(chatRef),
-            getDoc(systemConfigRef)
+            chatRef.get(),
+            systemConfigRef.get()
         ]);
         
-        if (!chatSnap.exists()) {
+        if (!chatSnap.exists) {
             logger.error(TAG, `Chat not found: ${chatId}`);
             return;
         }
         
-        const chat = chatSnap.data();
-        const systemConfig = systemSnap.exists() ? systemSnap.data() : null;
+        const chat = chatSnap.data()!;
+        const systemConfig = systemSnap.exists ? systemSnap.data() : null;
 
         // --- CONTEXT RESOLUTION ---
         const currentStage = (chat.leadStage as LeadStage) || 'greeting';
@@ -55,9 +53,9 @@ export const runSDR = async (chatId: string, _triggerMsgId?: string, mediaType?:
 
         let contactData = null;
         if (chat.contactId) {
-            const contactRef = doc(serverDb, 'contacts', chat.contactId);
-            const contactSnap = await getDoc(contactRef);
-            if (contactSnap.exists()) {
+            const contactRef = adminDb.collection('contacts').doc(chat.contactId);
+            const contactSnap = await contactRef.get();
+            if (contactSnap.exists) {
                 contactData = contactSnap.data();
             }
         }
@@ -80,9 +78,8 @@ export const runSDR = async (chatId: string, _triggerMsgId?: string, mediaType?:
             return;
         }
         
-        const msgsColl = collection(serverDb, 'messages');
-        const msgsQuery = query(msgsColl, where('chatId', '==', chatId), orderBy('timestamp', 'desc'), limit(30));
-        const msgsSnap = await getDocs(msgsQuery);
+        const msgsColl = adminDb.collection('messages');
+        const msgsSnap = await msgsColl.where('chatId', '==', chatId).orderBy('timestamp', 'desc').limit(30).get();
         const msgs = msgsSnap.docs.map(d => d.data()).reverse();
 
         // Use the passed mediaType or fallback to the last message in history
@@ -91,7 +88,7 @@ export const runSDR = async (chatId: string, _triggerMsgId?: string, mediaType?:
         // Reset sdrProcessing if current message is not an image (to prevent stale states)
         if (effectiveMediaType !== 'image' && chat.sdrProcessing) {
             logger.info(TAG, '[SDR STATE] Resetting sdrProcessing for non-image message.');
-            await setDoc(chatRef, { sdrProcessing: false, sdrProcessingSince: null }, { merge: true });
+            await chatRef.set({ sdrProcessing: false, sdrProcessingSince: null }, { merge: true });
         }
 
         // 1. OBRIGATÓRIO: O SDR não inicia antes do Webhook terminar o upload.
@@ -102,7 +99,7 @@ export const runSDR = async (chatId: string, _triggerMsgId?: string, mediaType?:
             return;
         }
 
-        await setDoc(chatRef, { sdrProcessing: true, sdrProcessingSince: serverTimestamp() }, { merge: true });
+        await chatRef.set({ sdrProcessing: true, sdrProcessingSince: FieldValue.serverTimestamp() }, { merge: true });
         logger.info(TAG, '[SDR] Starting after upload');
 
         const lastMsg = msgs[msgs.length - 1];
@@ -354,17 +351,17 @@ export const runSDR = async (chatId: string, _triggerMsgId?: string, mediaType?:
                 ).catch(() => {});
             }
 
-            setDoc(doc(collection(serverDb, 'messages'), `sdr_track_${chatId}_${Date.now()}`), {
+            adminDb.collection('messages').doc(`sdr_track_${chatId}_${Date.now()}`).set({
                 chatId, remoteJid: chat.remoteJid || '', contactId: chat.contactId || '',
                 fromMe: true, direction: 'outbound',
                 text: '[Status do pedido enviado]', body: '[Status do pedido enviado]',
-                mediaType: 'text', timestamp: serverTimestamp(), createdAt: serverTimestamp(),
+                mediaType: 'text', timestamp: FieldValue.serverTimestamp(), createdAt: FieldValue.serverTimestamp(),
                 status: 'sent', source: 'sdr',
             }, { merge: true }).catch(err => logger.error(TAG, 'Failed to save tracking msg', err));
 
-            setDoc(chatRef, {
+            chatRef.set({
                 lastMessage: '[Status do pedido enviado]',
-                lastMessageAt: serverTimestamp(),
+                lastMessageAt: FieldValue.serverTimestamp(),
                 lastMessageDirection: 'outbound',
             }, { merge: true }).catch(err => logger.error(TAG, 'Failed to update chat after tracking', err));
 
@@ -624,7 +621,7 @@ MODO ÁUDIO — REGRAS EXTRAS EXCLUSIVAS DO TTS:
             // Persist SDR response to messages collection so future turns have full conversation context.
             // Evolution API may not reliably echo back fromMe audio messages with text content.
             const sdrMsgId = `sdr_out_${chatId}_${Date.now()}`;
-            setDoc(doc(collection(serverDb, 'messages'), sdrMsgId), {
+            adminDb.collection('messages').doc(sdrMsgId).set({
                 id: sdrMsgId,
                 messageId: sdrMsgId,
                 chatId,
@@ -635,15 +632,15 @@ MODO ÁUDIO — REGRAS EXTRAS EXCLUSIVAS DO TTS:
                 text: sanitizedText,
                 body: sanitizedText,
                 mediaType: (agentConfig.respondWithAudio && resolvedAudioMode) ? 'audio' : 'text',
-                timestamp: serverTimestamp(),
-                createdAt: serverTimestamp(),
+                timestamp: FieldValue.serverTimestamp(),
+                createdAt: FieldValue.serverTimestamp(),
                 status: 'sent',
                 source: 'sdr',
             }, { merge: true }).catch(err => logger.error(TAG, 'Failed to save SDR response to messages', err));
 
-            await setDoc(chatRef, {
+            await chatRef.set({
                 lastMessage: responseText,
-                lastMessageAt: serverTimestamp(),
+                lastMessageAt: FieldValue.serverTimestamp(),
                 leadStage: nextStage,
                 lastMessageDirection: 'outbound',
                 aiProvider: provider
@@ -667,7 +664,7 @@ MODO ÁUDIO — REGRAS EXTRAS EXCLUSIVAS DO TTS:
     } catch (e: any) {
         logger.error(TAG, '[FATAL ERROR]', e);
     } finally {
-        await setDoc(chatRef, { sdrProcessing: false, sdrProcessingSince: null }, { merge: true });
+        await chatRef.set({ sdrProcessing: false, sdrProcessingSince: null }, { merge: true });
         logger.info(TAG, `[FINISH] Chat: ${chatId}`);
     }
 };

@@ -1,8 +1,17 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Only signed-in CRM operators (Google sign-in, verified e-mail on the allow-list).
+    // The backend uses the Admin SDK, which bypasses these rules.
+    // Keep this list in sync with ADMIN_EMAILS on the server.
+    function isOperator() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email in ['michelskapp@gmail.com'];
+    }
+
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if isOperator();
     }
   }
 }

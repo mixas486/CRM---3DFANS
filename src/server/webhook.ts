@@ -1,20 +1,5 @@
-import {
-  collection,
-  doc,
-  setDoc,
-  updateDoc,
-  getDoc,
-  query,
-  where,
-  getDocs,
-  increment,
-  limit,
-  orderBy,
-  Timestamp,
-  serverTimestamp
-} from 'firebase/firestore';
-
-import { serverDb } from './firebase';
+import { FieldValue } from 'firebase-admin/firestore';
+import { adminDb } from './firebase-admin';
 import { resolveSDRState } from '../utils/sdrState'; 
 
 import { isValidE164BR } from './phoneUtils';
@@ -33,6 +18,30 @@ console.log('[WEBHOOK] Media services loaded');
 export function normalizeJid(jid: string): string {
   if (!jid) return '';
   return jid.trim();
+}
+
+// Opt-out keywords come from system/settings.optOutKeywords (editable in Settings), cached for a minute.
+const DEFAULT_OPT_OUT_KEYWORDS = ['sair', 'parar', 'pare', 'cancelar', 'stop', 'descadastrar', 'remover'];
+let optOutCache: { words: Set<string>; at: number } | null = null;
+
+const normalizeOptOut = (s: string) =>
+  s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z\s]/g, '').trim();
+
+async function isOptOutMessage(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (!optOutCache || Date.now() - optOutCache.at > 60_000) {
+    let words = DEFAULT_OPT_OUT_KEYWORDS;
+    try {
+      const snap = await adminDb.collection('system').doc('settings').get();
+      const configured = snap.data()?.optOutKeywords;
+      if (Array.isArray(configured) && configured.length) words = configured;
+    } catch (err) {
+      console.error('[OPT-OUT] Failed to load keywords, using defaults', err);
+    }
+    optOutCache = { words: new Set(words.map(normalizeOptOut).filter(Boolean)), at: Date.now() };
+  }
+  // Whole-message match only, so "não quero cancelar meu pedido" doesn't trigger it.
+  return optOutCache.words.has(normalizeOptOut(text));
 }
 
 const mediaPersistenceMap = new Set<string>();
@@ -90,12 +99,10 @@ async function updateSyncStats(
   count: number
 ) {
   try {
-    const ref = doc(collection(serverDb, 'system'), 'sync_status');
+    const ref = adminDb.collection('system').doc('sync_status');
 
-    await setDoc(
-      ref,
-      {
-        [field]: increment(count),
+    await ref.set({
+        [field]: FieldValue.increment(count),
         updatedAt: Date.now()
       },
       { merge: true }
@@ -147,20 +154,15 @@ async function ensureContactExists(
     isLid
   });
 
-  const contactsRef = collection(serverDb, 'contacts');
+  const contactsRef = adminDb.collection('contacts');
 
-  const q = query(
-    contactsRef,
-    where('telefoneE164', '==', phoneE164)
-  );
-
-  const snap = await getDocs(q);
+  const snap = await contactsRef.where('telefoneE164', '==', phoneE164).get();
 
   if (snap.empty) {
 
-    const newRef = doc(contactsRef);
+    const newRef = contactsRef.doc();
 
-    await setDoc(newRef, {
+    await newRef.set({
       id: newRef.id,
       nome: pushName || phoneDigits,
       telefoneRaw: phoneDigits,
@@ -211,15 +213,15 @@ async function ensureContactExists(
     console.log('[FIRESTORE CONTACT UPDATED]', { contactId: existingId, pushName: pushName.trim() });
   }
 
-  await setDoc(doc(serverDb, 'contacts', existingId), updates, { merge: true });
+  await adminDb.collection('contacts').doc(existingId).set(updates, { merge: true });
 
   return existingId;
 }
 
 async function handleMessageUpsert(data: any, baseUrl: string, instance?: string) {
 
-  const systemConfigSnap = await getDoc(doc(serverDb, 'system', 'system'));
-  const systemConfig = systemConfigSnap.exists() ? systemConfigSnap.data() : null;
+  const systemConfigSnap = await adminDb.collection('system').doc('system').get();
+  const systemConfig = systemConfigSnap.exists ? systemConfigSnap.data() : null;
 
   let messagesList: any[] = [];
 
@@ -452,7 +454,7 @@ async function handleMessageUpsert(data: any, baseUrl: string, instance?: string
           }
       }
 
-      await setDoc(doc(serverDb, 'contacts', contactId), {
+      await adminDb.collection('contacts').doc(contactId).set({
         lastContactAt: Date.now(),
         ...(fromMe ? { lastOutboundAt: Date.now() } : { lastInboundAt: Date.now() }),
         whatsappLinked: true,
@@ -460,13 +462,11 @@ async function handleMessageUpsert(data: any, baseUrl: string, instance?: string
         ...(msgData.profilePicUrl ? { profilePicUrl: msgData.profilePicUrl } : {})
       }, { merge: true });
 
-      const msgRef = doc(collection(serverDb, 'messages'), msgId);
+      const msgRef = adminDb.collection('messages').doc(msgId);
 
       const phoneE164 = isLid ? '' : `+${realPhone}`;
 
-      await setDoc(
-        msgRef,
-        {
+      await msgRef.set({
           id: msgId,
           messageId: msgId,
           chatId: chatId,
@@ -487,9 +487,9 @@ async function handleMessageUpsert(data: any, baseUrl: string, instance?: string
           caption,
           fileName,
           messageContent: { key: msgData.key || {}, message: msgData.message || {} }, // Full msg for proxy decryption
-          timestamp: serverTimestamp(),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+          timestamp: FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
           status: fromMe ? 'sent' : 'received'
         },
         { merge: true }
@@ -510,32 +510,30 @@ async function handleMessageUpsert(data: any, baseUrl: string, instance?: string
       });
 
       // Ensure chat document exists before any message or media operations
-      const chatRef = doc(collection(serverDb, 'chats'), chatId);
-      await setDoc(chatRef, { id: chatId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() }, { merge: true });
+      const chatRef = adminDb.collection('chats').doc(chatId);
+      await chatRef.set({ id: chatId, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
 
-      const chatSnap = await getDoc(chatRef);
+      const chatSnap = await chatRef.get();
       const chatSnapData = chatSnap.data();
 
       let unreadCount = 0;
 
       if (!fromMe) {
-        unreadCount = chatSnap.exists()
-          ? (chatSnap.data().unreadCount || 0) + 1
+        unreadCount = chatSnap.exists
+          ? (chatSnap.data()!.unreadCount || 0) + 1
           : 1;
       }
 
       else {
-        unreadCount = chatSnap.exists()
-          ? (chatSnap.data().unreadCount || 0)
+        unreadCount = chatSnap.exists
+          ? (chatSnap.data()!.unreadCount || 0)
           : 0;
       }
 
       const existingChatName = chatSnap.data()?.pushName || chatSnap.data()?.contactName;
       const contactName = (pushName && pushName.trim()) ? pushName.trim() : (existingChatName || 'Contato');
 
-      await setDoc(
-        chatRef,
-        {
+      await chatRef.set({
           id: chatId,
           contactId: contactId, // Store contactId in chat doc for SDR
           remoteJid: remoteJid,
@@ -543,21 +541,21 @@ async function handleMessageUpsert(data: any, baseUrl: string, instance?: string
           pushName: contactName,
           unreadCount,
           lastMessage: text || `[${mediaType}]`,
-          lastMessageAt: serverTimestamp(),
+          lastMessageAt: FieldValue.serverTimestamp(),
           instanceId: instance,
-          updatedAt: serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
           ...(fromMe ? {
             hasOutbound: true,
-            outboundCount: increment(1),
-            lastOutboundAt: serverTimestamp(),
+            outboundCount: FieldValue.increment(1),
+            lastOutboundAt: FieldValue.serverTimestamp(),
             lastMessageDirection: 'outbound',
-            ...(!chatSnap.data()?.firstOutboundAt ? { firstOutboundAt: serverTimestamp() } : {}),
+            ...(!chatSnap.data()?.firstOutboundAt ? { firstOutboundAt: FieldValue.serverTimestamp() } : {}),
             ...(!chatSnap.data()?.firstInboundAt ? {} : {})
           } : {
-            inboundCount: increment(1),
-            lastInboundAt: serverTimestamp(),
+            inboundCount: FieldValue.increment(1),
+            lastInboundAt: FieldValue.serverTimestamp(),
             lastMessageDirection: 'inbound',
-            ...(!chatSnap.data()?.firstInboundAt ? { firstInboundAt: serverTimestamp() } : {}),
+            ...(!chatSnap.data()?.firstInboundAt ? { firstInboundAt: FieldValue.serverTimestamp() } : {}),
             ...(chatSnap.data()?.hasOutbound ? { repliedAfterOutbound: true } : {})
           })
         },
@@ -565,7 +563,21 @@ async function handleMessageUpsert(data: any, baseUrl: string, instance?: string
       );
 
       if (!fromMe && chatSnap.data()?.hasOutbound && !chatSnap.data()?.repliedAfterOutbound && contactId) {
-        await setDoc(doc(serverDb, 'contacts', contactId), { repliedAfterOutbound: true }, { merge: true });
+        await adminDb.collection('contacts').doc(contactId).set({ repliedAfterOutbound: true }, { merge: true });
+      }
+
+      // --- OPT-OUT (LGPD / anti-ban): a lead who says "sair"/"parar" stops getting AI replies and campaigns ---
+      if (!fromMe && mediaType === 'text' && await isOptOutMessage(text)) {
+        console.log('[OPT-OUT] Lead requested opt-out', { chatId, contactId });
+        await adminDb.collection('contacts').doc(contactId).set({
+          optIn: false,
+          optOutAt: Date.now(),
+          sdrStatus: 'sdr_disabled',
+          needsReview: true, // a human should confirm (e.g. "cancelar" may be about an order)
+          tags: FieldValue.arrayUnion('opt-out'),
+        }, { merge: true });
+        await chatRef.set({ sdrEnabled: false, optOut: true }, { merge: true });
+        continue;
       }
 
       const shouldRunSDR = resolveSDRState(chatSnapData, systemConfig as any);
@@ -574,7 +586,7 @@ async function handleMessageUpsert(data: any, baseUrl: string, instance?: string
           chatId: chatId,
           fromMe,
           shouldRunSDR,
-          chatExists: chatSnap.exists(),
+          chatExists: chatSnap.exists,
           globalSDREnabled: systemConfig?.globalSDREnabled
       });
 
@@ -704,10 +716,9 @@ async function handleConnectionUpdate(data: any) {
     return;
   }
 
-  const ref = doc(collection(serverDb, 'system'), 'evolution_status');
+  const ref = adminDb.collection('system').doc('evolution_status');
 
-  await setDoc(
-    ref,
+  await ref.set(
     {
       state: state,
       updatedAt: Date.now()
@@ -730,18 +741,15 @@ async function triggerCampaignImageReply(contactId: string, phoneE164: string, i
   if (!number || number.length < 10) return;
 
   const windowMs = 1 * 60 * 60 * 1000;
-  const cutoff = Timestamp.fromMillis(Date.now() - windowMs);
+  const cutoffMs = Date.now() - windowMs;
 
-  const queueSnap = await getDocs(
-    query(
-      collection(serverDb, 'campaign_queue'),
-      where('contactId', '==', contactId),
-      where('status', '==', 'enviado'),
-      where('processedAt', '>=', cutoff.toMillis()),
-      orderBy('processedAt', 'desc'),
-      limit(5)
-    )
-  );
+  const queueSnap = await adminDb.collection('campaign_queue')
+    .where('contactId', '==', contactId)
+    .where('status', '==', 'enviado')
+    .where('processedAt', '>=', cutoffMs)
+    .orderBy('processedAt', 'desc')
+    .limit(5)
+    .get();
   if (queueSnap.empty) return;
 
   // Track reply: increment respondidos once per contact per campaign
@@ -749,16 +757,16 @@ async function triggerCampaignImageReply(contactId: string, phoneE164: string, i
   let campaignId = unrepliedDoc?.data().campaignId ?? queueSnap.docs[0].data().campaignId;
 
   if (unrepliedDoc) {
-    await updateDoc(unrepliedDoc.ref, { repliedToCampaign: true });
-    await updateDoc(doc(serverDb, 'campaigns', campaignId), {
-      'stats.respondidos': increment(1),
+    await unrepliedDoc.ref.update({ repliedToCampaign: true });
+    await adminDb.collection('campaigns').doc(campaignId).update({
+      'stats.respondidos': FieldValue.increment(1),
     });
     console.log(`[CAMPAIGN REPLY] respondidos++ for campaign ${campaignId}`);
   }
 
-  const campaignSnap = await getDoc(doc(serverDb, 'campaigns', campaignId));
-  if (!campaignSnap.exists()) return;
-  const campaign = campaignSnap.data();
+  const campaignSnap = await adminDb.collection('campaigns').doc(campaignId).get();
+  if (!campaignSnap.exists) return;
+  const campaign = campaignSnap.data()!;
 
   const evoUrl = process.env.EVOLUTION_API_URL?.replace(/\/$/, '');
   const evoKey = process.env.EVOLUTION_API_KEY;
@@ -772,7 +780,7 @@ async function triggerCampaignImageReply(contactId: string, phoneE164: string, i
     const imageReplyDoc = queueSnap.docs.find(d => !d.data().imageReplySent);
     if (imageReplyDoc) {
       const apiBase = (campaign.imageReplyApiUrl || 'https://miniaturas.3dfans.pro/api/image-by-phone').replace(/\/$/, '');
-      await updateDoc(imageReplyDoc.ref, { imageReplySent: true, imageReplySentAt: Date.now() });
+      await imageReplyDoc.ref.update({ imageReplySent: true, imageReplySentAt: Date.now() });
 
       console.log(`[CAMPAIGN IMAGE REPLY] Calling image API for ${phoneE164}`);
       let imageUrl = '';
@@ -818,7 +826,7 @@ async function triggerCampaignImageReply(contactId: string, phoneE164: string, i
   if (campaign.enableAutoReply && campaign.autoReplyText?.trim()) {
     const autoReplyDoc = queueSnap.docs.find(d => !d.data().autoReplySent);
     if (autoReplyDoc) {
-      await updateDoc(autoReplyDoc.ref, { autoReplySent: true, autoReplySentAt: Date.now() });
+      await autoReplyDoc.ref.update({ autoReplySent: true, autoReplySentAt: Date.now() });
 
       const replyText = campaign.autoReplyText.trim();
       const replyImageUrl = campaign.autoReplyImageUrl?.trim();

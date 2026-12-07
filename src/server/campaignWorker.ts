@@ -1,5 +1,5 @@
-import { collection, doc, setDoc, updateDoc, getDoc, query, where, getDocs, onSnapshot, increment, limit, getCountFromServer } from 'firebase/firestore';
-import { serverDb } from './firebase';
+import { FieldValue } from 'firebase-admin/firestore';
+import { adminDb } from './firebase-admin';
 
 const activeCampaigns = new Map<string, boolean>();
 
@@ -10,9 +10,9 @@ async function getCachedSystemSettings() {
   const now = Date.now();
   if (!cachedSystemSettings || (now - lastSettingsFetchTime > 15000)) {
     console.log('[Campaign Worker] Cache miss or stale settings. Reading "system/settings" doc from Firestore...');
-    const settingsRef = doc(serverDb, 'system', 'settings');
-    const settingsSnap = await getDoc(settingsRef);
-    if (settingsSnap.exists()) {
+    const settingsRef = adminDb.collection('system').doc('settings');
+    const settingsSnap = await settingsRef.get();
+    if (settingsSnap.exists) {
       cachedSystemSettings = settingsSnap.data();
     } else {
       cachedSystemSettings = {
@@ -39,16 +39,16 @@ async function getCachedSystemSettings() {
 export function initCampaignWorker() {
   console.log('[Campaign Worker] Starting Campaign Processing Engine Realtime Worker...');
   
-  const campaignsColl = collection(serverDb, 'campaigns');
-  const q = query(campaignsColl, where('status', '==', 'running'));
+  const campaignsColl = adminDb.collection('campaigns');
+  const q = campaignsColl.where('status', '==', 'running');
 
   // Scheduler: every 30s activates campaigns/paused-resumes that are due
   setInterval(async () => {
     try {
       const now = Date.now();
       const [scheduledSnap, pausedSnap] = await Promise.all([
-        getDocs(query(collection(serverDb, 'campaigns'), where('status', '==', 'scheduled'))),
-        getDocs(query(collection(serverDb, 'campaigns'), where('status', '==', 'paused')))
+        adminDb.collection('campaigns').where('status', '==', 'scheduled').get(),
+        adminDb.collection('campaigns').where('status', '==', 'paused').get()
       ]);
       const due = [...scheduledSnap.docs, ...pausedSnap.docs].filter(d => {
         const t = d.data().scheduledStartAt;
@@ -56,7 +56,7 @@ export function initCampaignWorker() {
       });
       for (const snap of due) {
         console.log(`[Scheduler] Activating campaign: ${snap.id}`);
-        await updateDoc(snap.ref, { status: 'running', scheduledStartAt: null });
+        await snap.ref.update({ status: 'running', scheduledStartAt: null });
         await createCampaignLog(snap.id, 'system', 'Agendador', 'Sistema', 'enviado',
           'Campanha ativada automaticamente pelo agendamento.');
       }
@@ -65,7 +65,7 @@ export function initCampaignWorker() {
     }
   }, 30000);
 
-  onSnapshot(q, (snapshot) => {
+  q.onSnapshot((snapshot) => {
     console.log(`[Campaign Worker] Snapshot received from Firestore campaigns. Found ${snapshot.size} active running campaigns on db.`);
     snapshot.docs.forEach((docSnap) => {
       const campaignId = docSnap.id;
@@ -150,13 +150,13 @@ async function processCampaign(campaignId: string) {
   console.log(`[Campaign Worker] Starting work for campaign: ${campaignId}`);
 
   // Fetch campaign details
-  const campaignRef = doc(serverDb, 'campaigns', campaignId);
+  const campaignRef = adminDb.collection('campaigns').doc(campaignId);
   let batchCounter = 0; // Local counter for batch pause logic
   
   while (true) {
     // 1. Check campaign status on each step in case of user interaction (e.g. paused)
-    const campaignSnap = await getDoc(campaignRef);
-    if (!campaignSnap.exists()) {
+    const campaignSnap = await campaignRef.get();
+    if (!campaignSnap.exists) {
       console.log(`[Campaign Worker] Campaign ${campaignId} was deleted. Terminating worker.`);
       activeCampaigns.delete(campaignId);
       break;
@@ -180,39 +180,36 @@ async function processCampaign(campaignId: string) {
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
 
-    // Optimized count of successfully sent queue items today using getCountFromServer (1 read instead of N reads!)
-    const queueColl = collection(serverDb, 'campaign_queue');
-    const sentTodayQuery = query(
-      queueColl,
-      where('status', '==', 'enviado'),
-      where('processedAt', '>=', todayStart.getTime())
-    );
-    const countSnap = await getCountFromServer(sentTodayQuery);
+    // Aggregation count of queue items sent today (1 read instead of N reads)
+    const queueColl = adminDb.collection('campaign_queue');
+    const countSnap = await queueColl
+      .where('status', '==', 'enviado')
+      .where('processedAt', '>=', todayStart.getTime())
+      .count()
+      .get();
     const sentTodaySize = countSnap.data().count;
     
     if (sentTodaySize >= dailyLimit) {
       console.warn(`[Campaign Worker] Daily transmission limit of ${dailyLimit} reached. Pausing campaign ${campaignId}.`);
-      await updateDoc(campaignRef, { status: 'paused' });
+      await campaignRef.update({ status: 'paused' });
       await createCampaignLog(campaignId, 'system_limit', 'Limitador de Transmissão', 'Limitação', 'paused', `O limite diário de ${dailyLimit} envios foi atingido. Campanha pausada.`);
       activeCampaigns.delete(campaignId);
       break;
     }
 
     // 4. Fetch the next pending queue item (limited to 1 to optimize Firestore read costs)
-    const pendingQuery = query(
-      queueColl,
-      where('campaignId', '==', campaignId),
-      where('status', '==', 'aguardando'),
-      limit(1)
-    );
-    const pendingSnap = await getDocs(pendingQuery);
+    const pendingSnap = await queueColl
+      .where('campaignId', '==', campaignId)
+      .where('status', '==', 'aguardando')
+      .limit(1)
+      .get();
     
     // LOG OBRIGATÓRIO: Queue loaded: X items
     console.log(`[Campaign Worker] Queue loaded: ${pendingSnap.size} items matching campaignId ${campaignId} with status 'aguardando'`);
     
     if (pendingSnap.empty) {
       console.log(`[Campaign Worker] Campaign ${campaignId} completed! All items processed.`);
-      await updateDoc(campaignRef, { status: 'completed' });
+      await campaignRef.update({ status: 'completed' });
       await createCampaignLog(campaignId, 'system_complete', 'Engine', 'Sistema', 'completed', 'Todos os disparos planejados foram concluídos com sucesso.');
       activeCampaigns.delete(campaignId);
       break;
@@ -220,7 +217,7 @@ async function processCampaign(campaignId: string) {
 
     const queueDoc = pendingSnap.docs[0];
     const queueItem = queueDoc.data();
-    const queueDocRef = doc(serverDb, 'campaign_queue', queueDoc.id);
+    const queueDocRef = adminDb.collection('campaign_queue').doc(queueDoc.id);
 
     // LOG OBRIGATÓRIO: Processing item: phone: contact: queueId:
     console.log(`[Campaign Worker] Processing item:
@@ -229,28 +226,28 @@ async function processCampaign(campaignId: string) {
 - queueId: ${queueDoc.id}`);
 
     // Update queue status to sending
-    await updateDoc(queueDocRef, { status: 'enviando' });
+    await queueDocRef.update({ status: 'enviando' });
 
     // 5. Verify contact opt-in and active status
-    const contactRef = doc(serverDb, 'contacts', queueItem.contactId);
+    const contactRef = adminDb.collection('contacts').doc(queueItem.contactId);
     
     // Fetch contact and associated chat (for SDR state)
     const instanceId = campaign.instanceId || process.env.EVOLUTION_INSTANCE || '3dfans';
     const parsedPhone = queueItem.telefoneE164.replace(/[^\d]/g, '');
     const chatIdVal = `${instanceId}:${parsedPhone}`;
-    const chatRef = doc(serverDb, 'chats', chatIdVal);
+    const chatRef = adminDb.collection('chats').doc(chatIdVal);
 
     const [contactSnap, chatSnap] = await Promise.all([
-        getDoc(contactRef),
-        getDoc(chatRef)
+        contactRef.get(),
+        chatRef.get()
     ]);
     
-    if (!contactSnap.exists()) {
+    if (!contactSnap.exists) {
       console.warn(`[Campaign Worker] Processing failed: Contact ID ${queueItem.contactId} does not exist in Firestore.`);
-      await updateDoc(queueDocRef, { status: 'falhou', error: 'Contato inexistente no CRM', processedAt: Date.now() });
-      await updateDoc(campaignRef, { 
-        'stats.falhas': increment(1),
-        'stats.aguardando': increment(-1)
+      await queueDocRef.update({ status: 'falhou', error: 'Contato inexistente no CRM', processedAt: Date.now() });
+      await campaignRef.update({ 
+        'stats.falhas': FieldValue.increment(1),
+        'stats.aguardando': FieldValue.increment(-1)
       });
       await createCampaignLog(campaignId, queueItem.contactId, queueItem.nome, queueItem.telefoneE164, 'falhou', 'Contato excluído do banco de dados.');
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -258,21 +255,21 @@ async function processCampaign(campaignId: string) {
     }
 
     const contact = contactSnap.data();
-    const chat = chatSnap.exists() ? chatSnap.data() : null;
+    const chat = chatSnap.exists ? chatSnap.data() : null;
 
     // --- Cooldown & Eligibility Check ---
     const eligibility = canSendCampaign(contact, chat);
     if (!eligibility.allowed) {
       console.warn(`[Campaign Worker] Skipping contact ${queueItem.nome}: ${eligibility.reason}`);
-      await updateDoc(queueDocRef, { 
+      await queueDocRef.update({ 
         status: 'falhou', 
         error: `IGNORADO (Cooldown): ${eligibility.reason}`, 
         processedAt: Date.now() 
       });
-      await updateDoc(campaignRef, { 
-        'stats.falhas': increment(1),
-        'stats.aguardando': increment(-1),
-        'stats.ignorados': increment(1)
+      await campaignRef.update({ 
+        'stats.falhas': FieldValue.increment(1),
+        'stats.aguardando': FieldValue.increment(-1),
+        'stats.ignorados': FieldValue.increment(1)
       });
       await createCampaignLog(campaignId, queueItem.contactId, queueItem.nome, queueItem.telefoneE164, 'falhou', `Pular: ${eligibility.reason}`);
       
@@ -284,10 +281,10 @@ async function processCampaign(campaignId: string) {
 
     if (!contact.optIn) {
       console.warn(`[Campaign Worker] Processing skipped: Contact "${queueItem.nome}" has optIn set to false.`);
-      await updateDoc(queueDocRef, { status: 'falhou', error: 'Contato sem Opt-In ativo', processedAt: Date.now() });
-      await updateDoc(campaignRef, { 
-        'stats.falhas': increment(1),
-        'stats.aguardando': increment(-1)
+      await queueDocRef.update({ status: 'falhou', error: 'Contato sem Opt-In ativo', processedAt: Date.now() });
+      await campaignRef.update({ 
+        'stats.falhas': FieldValue.increment(1),
+        'stats.aguardando': FieldValue.increment(-1)
       });
       await createCampaignLog(campaignId, queueItem.contactId, queueItem.nome, queueItem.telefoneE164, 'falhou', 'Bloqueado: Contato desabilitou recebimento (opt-in falso).');
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -296,10 +293,10 @@ async function processCampaign(campaignId: string) {
 
     if (contact.status !== 'active') {
       console.warn(`[Campaign Worker] Processing skipped: Contact "${queueItem.nome}" is archived or inactive in CRM.`);
-      await updateDoc(queueDocRef, { status: 'falhou', error: 'Contato inativo no CRM', processedAt: Date.now() });
-      await updateDoc(campaignRef, { 
-        'stats.falhas': increment(1),
-        'stats.aguardando': increment(-1)
+      await queueDocRef.update({ status: 'falhou', error: 'Contato inativo no CRM', processedAt: Date.now() });
+      await campaignRef.update({ 
+        'stats.falhas': FieldValue.increment(1),
+        'stats.aguardando': FieldValue.increment(-1)
       });
       await createCampaignLog(campaignId, queueItem.contactId, queueItem.nome, queueItem.telefoneE164, 'falhou', 'Bloqueado: Contato arquivado ou inativo.');
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -336,9 +333,9 @@ async function processCampaign(campaignId: string) {
 
       if (typeof rawNumber === 'string' && rawNumber.includes('@lid')) {
         console.error('[SEND BLOCKED] Campaign worker recusou número derivado de @lid:', rawNumber);
-        await updateDoc(campaignRef, {
-          'stats.falhas': increment(1),
-          'stats.aguardando': increment(-1)
+        await campaignRef.update({
+          'stats.falhas': FieldValue.increment(1),
+          'stats.aguardando': FieldValue.increment(-1)
         });
         await createCampaignLog(campaignId, queueItem.contactId, queueItem.nome, rawNumber, 'falhou', `Bloqueado: identificador @lid não é um telefone válido (${rawNumber}). Resincronize o contato.`);
         await new Promise((resolve) => setTimeout(resolve, 500));
@@ -351,9 +348,9 @@ async function processCampaign(campaignId: string) {
 
       if (!number.startsWith('55') || number.length < 12) {
         console.error('[SEND BLOCKED] Campaign worker found invalid phone number:', number);
-        await updateDoc(campaignRef, { 
-          'stats.falhas': increment(1),
-          'stats.aguardando': increment(-1)
+        await campaignRef.update({ 
+          'stats.falhas': FieldValue.increment(1),
+          'stats.aguardando': FieldValue.increment(-1)
         });
         await createCampaignLog(campaignId, queueItem.contactId, queueItem.nome, number, 'falhou', `Bloqueado: Telefone inválido (${number}). Requer código de país 55 e mínimo de 12 dígitos.`);
         await new Promise((resolve) => setTimeout(resolve, 500));
@@ -456,7 +453,7 @@ async function processCampaign(campaignId: string) {
       const remoteJid = `${number}@s.whatsapp.net`;
 
       // Record successful dispatch
-      await updateDoc(queueDocRef, {
+      await queueDocRef.update({
         status: 'enviado',
         messageId: remoteMessageId,
         processedAt: Date.now()
@@ -465,16 +462,16 @@ async function processCampaign(campaignId: string) {
       console.log(`[Campaign Worker] Message successfully sent to ${queueItem.nome}. ID: ${remoteMessageId}`);
 
       // Update campaign general statistics
-      await updateDoc(campaignRef, {
-        'stats.enviados': increment(1),
-        'stats.aguardando': increment(-1)
+      await campaignRef.update({
+        'stats.enviados': FieldValue.increment(1),
+        'stats.aguardando': FieldValue.increment(-1)
       });
 
       await createCampaignLog(campaignId, queueItem.contactId, queueItem.nome, queueItem.telefoneE164, 'enviado', 'Mensagem enviada via Evolution API.', remoteMessageId, messageText);
 
       // Save Message to system wide messages to let it show up in CRM dashboards
-      const msgRef = doc(collection(serverDb, 'messages'), remoteMessageId);
-      await setDoc(msgRef, {
+      const msgRef = adminDb.collection('messages').doc(remoteMessageId);
+      await msgRef.set({
         chatId: chatIdVal,
         remoteJid: remoteJid,
         phoneE164: parsedPhone,
@@ -489,7 +486,7 @@ async function processCampaign(campaignId: string) {
       });
 
       // Optionally update CRM contact's lastContactAt timestamp
-      await updateDoc(doc(serverDb, 'contacts', queueItem.contactId), {
+      await adminDb.collection('contacts').doc(queueItem.contactId).update({
         lastContactAt: Date.now(),
         lastOutboundAt: Date.now(),
         lastCampaignAt: Date.now()
@@ -500,22 +497,22 @@ async function processCampaign(campaignId: string) {
       
       const errorStr = apiError.message || String(apiError);
 
-      await updateDoc(queueDocRef, {
+      await queueDocRef.update({
         status: 'falhou',
         error: errorStr,
         processedAt: Date.now()
       });
 
-      await updateDoc(campaignRef, {
-        'stats.falhas': increment(1),
-        'stats.aguardando': increment(-1)
+      await campaignRef.update({
+        'stats.falhas': FieldValue.increment(1),
+        'stats.aguardando': FieldValue.increment(-1)
       });
 
       await createCampaignLog(campaignId, queueItem.contactId, queueItem.nome, queueItem.telefoneE164, 'falhou', `Falha Evolution API: ${errorStr}`);
 
       if (apiError.isInvalidNumber) {
          try {
-            await updateDoc(doc(serverDb, 'contacts', queueItem.contactId), {
+            await adminDb.collection('contacts').doc(queueItem.contactId).update({
                 optIn: false,
                 status: 'invalid',
                 notes: 'Desativado: Número não possui WhatsApp ativo (Detectado pela API da Evolution).',
@@ -541,7 +538,7 @@ async function processCampaign(campaignId: string) {
       await createCampaignLog(campaignId, 'system', 'Worker', 'Segurança', 'enviado', `Pausa de segurança: ${batchPause/1000}s após lote de ${batchSize} disparos.`);
       
       // Notify frontend about the pause
-      await updateDoc(campaignRef, {
+      await campaignRef.update({
         batchPauseUntil: Date.now() + batchPause,
         batchPauseDuration: batchPause
       });
@@ -550,7 +547,7 @@ async function processCampaign(campaignId: string) {
       await new Promise((resolve) => setTimeout(resolve, batchPause));
 
       // Clear pause status
-      await updateDoc(campaignRef, {
+      await campaignRef.update({
         batchPauseUntil: null
       });
     } else {
@@ -658,9 +655,9 @@ async function createCampaignLog(
   sentBody?: string
 ) {
   try {
-    const logsColl = collection(serverDb, 'campaign_logs');
-    const newLogRef = doc(logsColl);
-    await setDoc(newLogRef, {
+    const logsColl = adminDb.collection('campaign_logs');
+    const newLogRef = logsColl.doc();
+    await newLogRef.set({
       id: newLogRef.id,
       campaignId,
       contactId,

@@ -8,6 +8,8 @@ let app: admin.app.App;
 if (!admin.apps.length) {
   app = admin.initializeApp({
     credential: admin.credential.applicationDefault(),
+    // Explicit so local runs don't depend on the environment advertising a project.
+    projectId: 'dfans-site',
     storageBucket: 'dfans-site.firebasestorage.app'
   });
 } else {
@@ -15,6 +17,8 @@ if (!admin.apps.length) {
 }
 
 export const adminDb = getFirestore(app, 'crm-3dfans');
+// Mirror the old client-SDK behaviour: silently drop `undefined` fields instead of throwing.
+adminDb.settings({ ignoreUndefinedProperties: true });
 export const adminStorage = getStorage(app);
 export const bucket = adminStorage.bucket();
 export const adminAuth = getAuth(app);

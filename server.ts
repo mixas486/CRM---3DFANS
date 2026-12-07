@@ -8,6 +8,8 @@ import { extractWhatsAppIdentity } from "./src/utils/whatsappIdentity";
 import { isValidE164BR } from "./src/server/phoneUtils";
 import { initRemoteLogging } from "./src/services/logging/logger";
 import { adminDb } from "./src/server/firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
+import { requireApiAuth, requireWebhookSecret, webhookUrlFor } from "./src/server/auth";
 
 const PORT = 3000;
 
@@ -50,6 +52,9 @@ async function startServer() {
 
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
+  // Every /api route requires a signed-in CRM user, except the public ones listed in auth.ts.
+  app.use("/api", requireApiAuth);
 
   // Phone helpers for OUTBOUND sends. Numbers here are user-provided E164
   // strings (not webhook payloads). Inbound identity always goes through
@@ -265,38 +270,35 @@ async function startServer() {
   app.get("/api/track/:trackId", async (req, res) => {
     try {
       const { trackId } = req.params;
-      const { collection, doc, getDoc, updateDoc, increment, setDoc } = await import("firebase/firestore");
-      const { serverDb } = await import("./src/server/firebase.ts");
-
       console.log(`[Click Tracking] Redirecting click: ${trackId}`);
-      const trackRef = doc(collection(serverDb, "click_tracking"), trackId);
-      const trackSnap = await getDoc(trackRef);
+      const trackRef = adminDb.collection("click_tracking").doc(trackId);
+      const trackSnap = await trackRef.get();
 
-      if (!trackSnap.exists()) {
+      if (!trackSnap.exists) {
         console.warn(`[Click Tracking] ID ${trackId} not found in Firestore. Redirecting to backup.`);
         return res.redirect("https://miniaturas.3dfans.pro");
       }
 
-      const trackData = trackSnap.data();
+      const trackData = trackSnap.data()!;
       const contactId = trackData.contactId || "";
       const destination = trackData.destinationUrl || "https://miniaturas.3dfans.pro";
 
       // 1. Increment clicks on track doc
-      await updateDoc(trackRef, {
-        clicks: increment(1),
+      await trackRef.update({
+        clicks: FieldValue.increment(1),
         lastClickedAt: Date.now()
       });
 
       // 2. Scale up leadScore of the contact with +15 points
       if (contactId) {
         console.log(`[Click Tracking] Scaling up score of contact ID ${contactId}`);
-        const contactRef = doc(collection(serverDb, "contacts"), contactId);
-        const contactSnap = await getDoc(contactRef);
-        if (contactSnap.exists()) {
-          const cData = contactSnap.data();
+        const contactRef = adminDb.collection("contacts").doc(contactId);
+        const contactSnap = await contactRef.get();
+        if (contactSnap.exists) {
+          const cData = contactSnap.data()!;
           const currentScore = (Number(cData.leadScore) || 20) + 15;
           const notesHistory = (cData.notes || "") + `\n[IA System: Clicou em link de tracking em ${new Date().toLocaleString()}]`;
-          await updateDoc(contactRef, {
+          await contactRef.update({
             leadScore: currentScore,
             valorEstimado: currentScore * 15,
             notes: notesHistory,
@@ -304,8 +306,8 @@ async function startServer() {
           });
 
           // Log click tracking event in campaign logs
-          const clicksLogsRef = doc(collection(serverDb, "campaign_logs"));
-          await setDoc(clicksLogsRef, {
+          const clicksLogsRef = adminDb.collection("campaign_logs").doc();
+          await clicksLogsRef.set({
             id: clicksLogsRef.id,
             contactId,
             nome: cData.nome || "Lead",
@@ -336,19 +338,19 @@ async function startServer() {
     });
 
   // Canonical Webhook Route (matching common Evolution API config)
-  app.post("/webhook/evolution", async (req, res) => {
+  app.post("/webhook/evolution", requireWebhookSecret, async (req, res) => {
     console.log('[WEBHOOK RAW BODY - /webhook/evolution]');
     console.log(JSON.stringify(req.body, null, 2));
     await handleEvolutionWebhook(req, res);
   });
 
-  app.post("/api/webhook/evolution", async (req, res) => {
+  app.post("/api/webhook/evolution", requireWebhookSecret, async (req, res) => {
     console.log('[WEBHOOK RAW BODY - /api/webhook/evolution]');
     console.log(JSON.stringify(req.body, null, 2));
     await handleEvolutionWebhook(req, res);
   });
 
-  app.post("/api/evolution/webhook", async (req, res) => {
+  app.post("/api/evolution/webhook", requireWebhookSecret, async (req, res) => {
     console.log('[WEBHOOK RAW BODY - /api/evolution/webhook]');
     console.log(JSON.stringify(req.body, null, 2));
     await handleEvolutionWebhook(req, res);
@@ -623,7 +625,7 @@ async function startServer() {
 
       const protocol = req.headers["x-forwarded-proto"] || "https";
       const baseUrl = `${protocol}://${req.headers.host}`;
-      const webhookUrl = `${baseUrl}/api/webhook/evolution`;
+      const webhookUrl = webhookUrlFor(baseUrl);
 
       const endpoint = `${url}/webhook/set/${instance}`;
       const payload = {
@@ -718,10 +720,7 @@ async function startServer() {
 
       // Write status to firestore if database exists
       try {
-        const { serverDb } = await import("./src/server/firebase.ts");
-        const { collection, doc, setDoc } = await import("firebase/firestore");
-        const statusRef = doc(collection(serverDb, "system"), "evolution_status");
-        await setDoc(statusRef, {
+        await adminDb.collection("system").doc("evolution_status").set({
           state: data?.instance?.state || "disconnected",
           updatedAt: Date.now()
         }, { merge: true });
@@ -876,11 +875,7 @@ async function startServer() {
       );
 
       // 1. Reset sync stats in Firestore
-      const { serverDb } = await import("./src/server/firebase.ts");
-      const { collection, doc, setDoc } = await import("firebase/firestore");
-
-      const syncRef = doc(collection(serverDb, "system"), "sync_status");
-      await setDoc(syncRef, {
+      await adminDb.collection("system").doc("sync_status").set({
         status: "syncing",
         chatsCount: 0,
         messagesCount: 0,
@@ -943,16 +938,13 @@ async function startServer() {
   // --- Real WhatsApp Contacts Sync Endpoint ---
   app.post("/api/evolution/sync-contacts", async (req, res): Promise<any> => {
     try {
-      const { collection, doc, getDocs, writeBatch, setDoc, getDoc } = await import("firebase/firestore");
-      const { serverDb } = await import("./src/server/firebase.ts");
-
       console.log("[WA Contacts Sync Started] Sincronizador de contatos disparado!");
 
-      const progressRef = doc(collection(serverDb, "system"), "sync_contacts_progress");
+      const progressRef = adminDb.collection("system").doc("sync_contacts_progress");
 
       const updateProgress = async (fields: any) => {
         try {
-          await setDoc(progressRef, {
+          await progressRef.set({
             ...fields,
             updatedAt: Date.now()
           }, { merge: true });
@@ -1076,7 +1068,7 @@ async function startServer() {
         // Carregar da coleção chats
         try {
           console.log("[WA Contacts Sync] Loading chats fallback...");
-          const chatsSnap = await getDocs(collection(serverDb, "chats"));
+          const chatsSnap = await adminDb.collection("chats").get();
           console.log("[WA Contacts Sync] Loaded chats fallback. Size:", chatsSnap.size);
           chatsSnap.forEach((d) => {
             const data = d.data();
@@ -1108,7 +1100,7 @@ async function startServer() {
 
       // 4. Carregar todo mapa de contatos atuais do CRM para deduplicação em memória (Economia extrema de cota e performance)
       console.log("[WA Contacts Sync] Loading contacts for in-memory deduplication...");
-      const contactsSnap = await getDocs(collection(serverDb, "contacts"));
+      const contactsSnap = await adminDb.collection("contacts").get();
       console.log("[WA Contacts Sync] Loaded existing contacts. Size:", contactsSnap.size);
       const activeContactsMap = new Map<string, any>();
       contactsSnap.forEach((doc) => {
@@ -1182,7 +1174,7 @@ async function startServer() {
       const BATCH_LIMIT = 100;
       for (let i = 0; i < parsedContacts.length; i += BATCH_LIMIT) {
         const chunk = parsedContacts.slice(i, i + BATCH_LIMIT);
-        const batch = writeBatch(serverDb);
+        const batch = adminDb.batch();
 
         for (const cnt of chunk) {
           try {
@@ -1193,7 +1185,7 @@ async function startServer() {
             const existingInDb = activeContactsMap.get(cnt.telefoneE164) || activeContactsMap.get(cnt.telefoneRaw);
 
             if (existingInDb) {
-              const contactRef = doc(collection(serverDb, "contacts"), existingInDb.id);
+              const contactRef = adminDb.collection("contacts").doc(existingInDb.id);
               
               const updatedPayload: any = {
                 pushName: cnt.name,
@@ -1215,7 +1207,7 @@ async function startServer() {
               
               // chatId canônico = instance:telefone (mesmo formato do webhook). NUNCA o @lid.
               const chatId = `${instance}:${cnt.telefoneRaw}`;
-              const chatRef = doc(collection(serverDb, "chats"), chatId);
+              const chatRef = adminDb.collection("chats").doc(chatId);
               batch.set(chatRef, {
                  remoteJid: cnt.remoteJid,
                  canonicalJid: cnt.canonicalJid,
@@ -1232,7 +1224,7 @@ async function startServer() {
               updated++;
               console.log(`[WA Contact Upserted] Merge: ${cnt.telefoneE164} merged to doc ID ${existingInDb.id}`);
             } else {
-              const contactRef = doc(collection(serverDb, "contacts"));
+              const contactRef = adminDb.collection("contacts").doc();
               
               const newDocPayload = {
                 id: contactRef.id,
@@ -1265,7 +1257,7 @@ async function startServer() {
               
               // chatId canônico = instance:telefone (mesmo formato do webhook). NUNCA o @lid.
               const chatId = `${instance}:${cnt.telefoneRaw}`;
-              const chatRef = doc(collection(serverDb, "chats"), chatId);
+              const chatRef = adminDb.collection("chats").doc(chatId);
               batch.set(chatRef, {
                  remoteJid: cnt.remoteJid,
                  canonicalJid: cnt.canonicalJid,
@@ -1334,10 +1326,7 @@ async function startServer() {
           console.error("[WA Sync Failed] Falha catastrófica no sync-contacts handler do Express:", realErr);
           
           try {
-            const { collection, doc, setDoc } = await import("firebase/firestore");
-            const { serverDb } = await import("./src/server/firebase.ts");
-            const progressRef = doc(collection(serverDb, "system"), "sync_contacts_progress");
-            await setDoc(progressRef, {
+            await adminDb.collection("system").doc("sync_contacts_progress").set({
               status: "failed",
               error: realErr.message || "Erro catastrófico indefinido no servidor.",
               updatedAt: Date.now()
@@ -1594,27 +1583,25 @@ Retorne APENAS um JSON válido no seguinte formato:
       const { contactId } = req.body;
       if (!contactId) return res.status(400).json({ error: "Missing contactId" });
 
-      const { serverDb } = await import("./src/server/firebase.ts");
-      const { collection, getDocs, query, orderBy, limit, doc, setDoc, where } = await import("firebase/firestore");
       const { generateAIResponse } = await import("./src/server/aiProviders.ts");
 
       // 1. Fetch chat history for this contact
-      const chatsSnapshot = await getDocs(query(collection(serverDb, "chats"), where("contactId", "==", contactId)));
-      
-      let chatId = null;
-      if (!chatsSnapshot.empty) {
-        chatId = chatsSnapshot.docs[0].id;
-      }
+      const chatsSnapshot = await adminDb.collection("chats").where("contactId", "==", contactId).limit(1).get();
+
+      const chatId = chatsSnapshot.empty ? null : chatsSnapshot.docs[0].id;
 
       if (!chatId) {
         return res.json({ status: "nao_analisado", temperature: 0, summary: "Cliente não possui mensagens no CRM." });
       }
 
-      // Fetch messages
-      const messagesRef = collection(serverDb, "chats", chatId, "messages");
-      const messagesSnap = await getDocs(query(messagesRef, orderBy("timestamp", "asc"), limit(50)));
-      
-      const messages = messagesSnap.docs.map(d => d.data());
+      // Messages live in the top-level `messages` collection, keyed by chatId (same query shape the SDR uses).
+      const messagesSnap = await adminDb.collection("messages")
+        .where("chatId", "==", chatId)
+        .orderBy("timestamp", "desc")
+        .limit(50)
+        .get();
+
+      const messages = messagesSnap.docs.map(d => d.data()).reverse();
       
       if (messages.length === 0) {
         return res.json({ status: "nao_analisado", temperature: 0, summary: "Nenhuma mensagem encontrada." });
@@ -1631,7 +1618,7 @@ Retorne APENAS um JSON válido no seguinte formato:
 
       const prompt = `CONVERSA:\n${conversationText}\n\nRetorne apenas o JSON.`;
 
-      const aiResult = await generateAIResponse(prompt, systemPrompt, 'gemini-2.5-flash');
+      const aiResult = await generateAIResponse(prompt, systemPrompt, 0.2);
       
       let parsed = { status: "nao_analisado", temperature: 0, summary: "Erro na análise" };
       try {
@@ -1641,8 +1628,7 @@ Retorne APENAS um JSON válido no seguinte formato:
       }
 
       // Save insights to contact
-      const contactRef = doc(serverDb, "contacts", contactId);
-      await setDoc(contactRef, {
+      await adminDb.collection("contacts").doc(contactId).set({
         aiInsights: {
           status: parsed.status,
           temperature: parsed.temperature,

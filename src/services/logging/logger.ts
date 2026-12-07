@@ -12,20 +12,18 @@ export interface ILogger {
 // Memory buffer for very early logs before DB is ready
 const logBuffer: any[] = [];
 let dbRef: any = null;
-let addDocRef: any = null;
-let serverTimestampRef: any = null;
+let serverTimestampRef: (() => any) | null = null;
 
 // Initialize logging to Firestore (only called on backend/server)
 export async function initRemoteLogging() {
   if (typeof window !== 'undefined') return; // Skip in browser
 
   try {
-    const { serverDb } = await import('../../server/firebase');
-    const { collection, addDoc, serverTimestamp } = await import('firebase/firestore');
-    
-    dbRef = serverDb;
-    addDocRef = addDoc;
-    serverTimestampRef = serverTimestamp;
+    const { adminDb } = await import('../../server/firebase-admin');
+    const { FieldValue } = await import('firebase-admin/firestore');
+
+    dbRef = adminDb;
+    serverTimestampRef = () => FieldValue.serverTimestamp();
 
     // Flush buffer
     while (logBuffer.length > 0) {
@@ -45,7 +43,7 @@ async function pushLog(level: LogLevel, tag: string, message: any, metadata?: an
   else if (level === 'WARN') console.warn(`[${tag} WARN] ${msgStr}`);
   else console.log(`[${tag}] ${msgStr}`);
 
-  if (!dbRef || !addDocRef || !serverTimestampRef) {
+  if (!dbRef || !serverTimestampRef) {
     if (logBuffer.length < 100) {
       logBuffer.push({ level, tag, message: msgStr, metadata, timestamp: Date.now() });
     }
@@ -53,7 +51,7 @@ async function pushLog(level: LogLevel, tag: string, message: any, metadata?: an
   }
 
   try {
-    await addDocRef(collection(dbRef, 'system_logs'), {
+    await dbRef.collection('system_logs').add({
       level,
       tag,
       message: msgStr,

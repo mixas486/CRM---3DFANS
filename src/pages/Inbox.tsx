@@ -12,6 +12,7 @@ import EmojiPicker, { Theme, EmojiClickData } from 'emoji-picker-react';
 import { useContacts } from '../hooks/useContacts';
 import { getSettings, updateContact } from '../services/firestore';
 import { db } from '../lib/firebase';
+import { withAccessToken } from '../lib/apiAuth';
 import { doc, setDoc, serverTimestamp, updateDoc, onSnapshot } from 'firebase/firestore';
 import { normalizeChat } from '../utils/chatNormalizer';
 
@@ -383,10 +384,11 @@ const MessageBubble = React.memo(({ msg, isOut, showTail }: { msg: any, isOut: b
     const getFinalMediaUrl = (url?: string) => {
         if (!url) return '';
         // If it's already a proxy URL or a base64, return as is
-        if (url.startsWith('/api/evolution/media-proxy') || url.startsWith('data:')) return url;
-        // If it's a WhatsApp encrypted URL, point to our proxy
+        if (url.startsWith('data:')) return url;
+        if (url.startsWith('/api/evolution/media-proxy')) return withAccessToken(url);
+        // If it's a WhatsApp encrypted URL, point to our proxy (auth via query param: <img> can't send headers)
         if (url.includes('whatsapp.net') || url.includes('whatsapp.com')) {
-             return `/api/evolution/media-proxy?instance=${msg.instanceId || msg.instance || '3dfans'}&msgId=${msg.id}`;
+             return withAccessToken(`/api/evolution/media-proxy?instance=${msg.instanceId || msg.instance || '3dfans'}&msgId=${msg.id}`);
         }
         return url;
     };

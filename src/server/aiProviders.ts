@@ -1,8 +1,7 @@
 import { GoogleGenAI } from "@google/genai";
 import OpenAI from "openai";
 import axios from "axios";
-import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
-import { serverStorage } from "./firebase";
+import { uploadToGCS } from "../services/storage/uploadToGCS";
 
 process.on('unhandledRejection', (reason, promise) => {
     console.error('[UNHANDLED REJECTION] at:', promise, 'reason:', reason);
@@ -360,12 +359,9 @@ export async function generateMiniaturePreview(imageUrl: string, promptBase: str
         const buffer = Buffer.from(imageRes.data);
 
         const fileName = `previews/miniature_${Date.now()}.png`;
-        const storageRef = ref(serverStorage, fileName);
-        
+
         console.log('[FIREBASE STORAGE UPLOAD] Uploading to bucket...');
-        await uploadBytes(storageRef, buffer, { contentType: 'image/png' });
-        
-        const publicUrl = await getDownloadURL(storageRef);
+        const publicUrl = await uploadToGCS(buffer, fileName, 'image/png');
         console.log('[PUBLIC URL GENERATED]', publicUrl);
 
         return publicUrl;

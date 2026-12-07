@@ -2,7 +2,6 @@ import React, { useState, useEffect } from 'react';
 import { collection, query, orderBy, onSnapshot, limit, where } from 'firebase/firestore';
 import { db } from '../../../lib/firebase';
 import { PreviewCard } from './PreviewCard';
-import { logger } from '../../../services/logging/logger';
 import { Loader2, Image as ImageIcon, Filter } from 'lucide-react';
 
 export const PreviewGrid: React.FC = () => {
@@ -11,7 +10,7 @@ export const PreviewGrid: React.FC = () => {
   const [filter, setFilter] = useState('all');
 
   useEffect(() => {
-    logger.info('ADMIN_PREVIEWS', 'Starting realtime listener');
+    console.log('[ADMIN_PREVIEWS] Starting realtime listener');
     
     let q = query(
       collection(db, 'previews'),

@@ -1,5 +1,5 @@
-import { doc, setDoc, increment, serverTimestamp } from 'firebase/firestore';
-import { serverDb } from '../../server/firebase';
+import { FieldValue } from 'firebase-admin/firestore';
+import { adminDb } from '../../server/firebase-admin';
 import { logger } from "../logging/logger";
 
 const TAG = 'AI_USAGE';
@@ -36,16 +36,16 @@ export async function trackAIUsage(
     const costUSD = calcCostUSD(provider, inputTokens, outputTokens);
     const costBRL = costUSD * USD_TO_BRL;
 
-    const ref = doc(serverDb, 'ai_usage_daily', date);
-    await setDoc(ref, {
+    const ref = adminDb.collection('ai_usage_daily').doc(date);
+    await ref.set({
       date,
-      [`${provider}_requests`]:     increment(1),
-      [`${provider}_inputTokens`]:  increment(inputTokens),
-      [`${provider}_outputTokens`]: increment(outputTokens),
-      [`${provider}_costUSD`]:      increment(costUSD),
-      totalCostUSD: increment(costUSD),
-      totalCostBRL: increment(costBRL),
-      updatedAt: serverTimestamp(),
+      [`${provider}_requests`]:     FieldValue.increment(1),
+      [`${provider}_inputTokens`]:  FieldValue.increment(inputTokens),
+      [`${provider}_outputTokens`]: FieldValue.increment(outputTokens),
+      [`${provider}_costUSD`]:      FieldValue.increment(costUSD),
+      totalCostUSD: FieldValue.increment(costUSD),
+      totalCostBRL: FieldValue.increment(costBRL),
+      updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   } catch (err) {
     logger.error(TAG, 'Failed to track AI usage', err);
@@ -58,14 +58,14 @@ export async function trackDalleUsage(imageCount = 1): Promise<void> {
     const costUSD = PRICING.dalle.perImage * imageCount;
     const costBRL = costUSD * USD_TO_BRL;
 
-    const ref = doc(serverDb, 'ai_usage_daily', date);
-    await setDoc(ref, {
+    const ref = adminDb.collection('ai_usage_daily').doc(date);
+    await ref.set({
       date,
-      dalle_images:  increment(imageCount),
-      dalle_costUSD: increment(costUSD),
-      totalCostUSD:  increment(costUSD),
-      totalCostBRL:  increment(costBRL),
-      updatedAt: serverTimestamp(),
+      dalle_images:  FieldValue.increment(imageCount),
+      dalle_costUSD: FieldValue.increment(costUSD),
+      totalCostUSD:  FieldValue.increment(costUSD),
+      totalCostBRL:  FieldValue.increment(costBRL),
+      updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   } catch (err) {
     logger.error(TAG, 'Failed to track DALL-E usage', err);
@@ -79,15 +79,15 @@ export async function trackTTSUsage(charCount: number): Promise<void> {
     const costUSD = (charCount / 1_000_000) * PRICING.tts.perMillionChars;
     const costBRL = costUSD * USD_TO_BRL;
 
-    const ref = doc(serverDb, 'ai_usage_daily', date);
-    await setDoc(ref, {
+    const ref = adminDb.collection('ai_usage_daily').doc(date);
+    await ref.set({
       date,
-      tts_requests:  increment(1),
-      tts_chars:     increment(charCount),
-      tts_costUSD:   increment(costUSD),
-      totalCostUSD:  increment(costUSD),
-      totalCostBRL:  increment(costBRL),
-      updatedAt: serverTimestamp(),
+      tts_requests:  FieldValue.increment(1),
+      tts_chars:     FieldValue.increment(charCount),
+      tts_costUSD:   FieldValue.increment(costUSD),
+      totalCostUSD:  FieldValue.increment(costUSD),
+      totalCostBRL:  FieldValue.increment(costBRL),
+      updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   } catch (err) {
     logger.error(TAG, 'Failed to track TTS usage', err);
@@ -101,15 +101,15 @@ export async function trackElevenLabsTTSUsage(charCount: number): Promise<void> 
     const costUSD = (charCount / 1_000_000) * PRICING.elevenlabs.perMillionChars;
     const costBRL = costUSD * USD_TO_BRL;
 
-    const ref = doc(serverDb, 'ai_usage_daily', date);
-    await setDoc(ref, {
+    const ref = adminDb.collection('ai_usage_daily').doc(date);
+    await ref.set({
       date,
-      elevenlabs_requests: increment(1),
-      elevenlabs_chars:    increment(charCount),
-      elevenlabs_costUSD:  increment(costUSD),
-      totalCostUSD:        increment(costUSD),
-      totalCostBRL:        increment(costBRL),
-      updatedAt:           serverTimestamp(),
+      elevenlabs_requests: FieldValue.increment(1),
+      elevenlabs_chars:    FieldValue.increment(charCount),
+      elevenlabs_costUSD:  FieldValue.increment(costUSD),
+      totalCostUSD:        FieldValue.increment(costUSD),
+      totalCostBRL:        FieldValue.increment(costBRL),
+      updatedAt:           FieldValue.serverTimestamp(),
     }, { merge: true });
   } catch (err) {
     logger.error(TAG, 'Failed to track ElevenLabs TTS usage', err);
@@ -124,15 +124,15 @@ export async function trackWhisperUsage(durationSeconds = 10): Promise<void> {
     const costUSD = minutes * PRICING.whisper.perMinute;
     const costBRL = costUSD * USD_TO_BRL;
 
-    const ref = doc(serverDb, 'ai_usage_daily', date);
-    await setDoc(ref, {
+    const ref = adminDb.collection('ai_usage_daily').doc(date);
+    await ref.set({
       date,
-      whisper_requests:        increment(1),
-      whisper_durationSeconds: increment(durationSeconds),
-      whisper_costUSD:         increment(costUSD),
-      totalCostUSD:            increment(costUSD),
-      totalCostBRL:            increment(costBRL),
-      updatedAt: serverTimestamp(),
+      whisper_requests:        FieldValue.increment(1),
+      whisper_durationSeconds: FieldValue.increment(durationSeconds),
+      whisper_costUSD:         FieldValue.increment(costUSD),
+      totalCostUSD:            FieldValue.increment(costUSD),
+      totalCostBRL:            FieldValue.increment(costBRL),
+      updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   } catch (err) {
     logger.error(TAG, 'Failed to track Whisper usage', err);
@@ -146,14 +146,14 @@ export async function trackGeminiImageUsage(imageCount = 1): Promise<void> {
     const costUSD = PRICING.geminiImage.perImage * imageCount;
     const costBRL = costUSD * USD_TO_BRL;
 
-    const ref = doc(serverDb, 'ai_usage_daily', date);
-    await setDoc(ref, {
+    const ref = adminDb.collection('ai_usage_daily').doc(date);
+    await ref.set({
       date,
-      gemini_images:  increment(imageCount),
-      gemini_imageCostUSD: increment(costUSD),
-      totalCostUSD:   increment(costUSD),
-      totalCostBRL:   increment(costBRL),
-      updatedAt: serverTimestamp(),
+      gemini_images:  FieldValue.increment(imageCount),
+      gemini_imageCostUSD: FieldValue.increment(costUSD),
+      totalCostUSD:   FieldValue.increment(costUSD),
+      totalCostBRL:   FieldValue.increment(costBRL),
+      updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
   } catch (err) {
     logger.error(TAG, 'Failed to track Gemini image usage', err);
