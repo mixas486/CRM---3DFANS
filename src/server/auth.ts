@@ -1,14 +1,28 @@
 import type { Request, Response, NextFunction } from 'express';
 import { timingSafeEqual } from 'node:crypto';
-import { adminAuth } from './firebase-admin';
+import { adminAuth, adminDb } from './firebase-admin';
 
-// Who may use the CRM. Comma-separated in ADMIN_EMAILS; the fallback keeps today's single-operator setup.
-const allowedEmails = new Set(
+// Super admins: always allowed. Comma-separated in ADMIN_EMAILS; keep in sync with firestore.rules and AuthContext.
+const superAdminEmails = new Set(
   (process.env.ADMIN_EMAILS || 'michelskapp@gmail.com')
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean),
 );
+
+// Other users are granted on the Permissions page: system/users/allowed/{email} = { role: 'admin' | 'viewer' }.
+// Cached briefly so each API call doesn't cost a Firestore read; revocations apply within a minute.
+const ALLOW_CACHE_MS = 60_000;
+const allowCache = new Map<string, { allowed: boolean; at: number }>();
+
+async function isAllowedEmail(email: string): Promise<boolean> {
+  if (superAdminEmails.has(email)) return true;
+  const hit = allowCache.get(email);
+  if (hit && Date.now() - hit.at < ALLOW_CACHE_MS) return hit.allowed;
+  const snap = await adminDb.collection('system').doc('users').collection('allowed').doc(email).get();
+  allowCache.set(email, { allowed: snap.exists, at: Date.now() });
+  return snap.exists;
+}
 
 // Paths under /api that must stay reachable without a user session.
 // Webhook paths are guarded separately by requireWebhookSecret.
@@ -37,7 +51,7 @@ export async function requireApiAuth(req: Request, res: Response, next: NextFunc
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     const email = decoded.email?.toLowerCase();
-    if (!email || !decoded.email_verified || !allowedEmails.has(email)) {
+    if (!email || !decoded.email_verified || !(await isAllowedEmail(email))) {
       return res.status(403).json({ error: 'Acesso negado' });
     }
     (req as any).user = decoded;

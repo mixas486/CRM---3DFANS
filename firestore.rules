@@ -1,17 +1,44 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Only signed-in CRM operators (Google sign-in, verified e-mail on the allow-list).
-    // The backend uses the Admin SDK, which bypasses these rules.
-    // Keep this list in sync with ADMIN_EMAILS on the server.
-    function isOperator() {
-      return request.auth != null
-        && request.auth.token.email_verified == true
-        && request.auth.token.email in ['michelskapp@gmail.com'];
+    // Access model (the backend uses the Admin SDK, which bypasses these rules):
+    //  - Super admin: hard-coded e-mail (keep in sync with ADMIN_EMAILS on the server and AuthContext).
+    //  - Other users: granted on the Permissions page, stored at system/users/allowed/{email} = { role }.
+    //  - Only admins may change who has access.
+
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
     }
 
-    match /{document=**} {
-      allow read, write: if isOperator();
+    function isSuperAdmin() {
+      return signedIn() && request.auth.token.email in ['michelskapp@gmail.com'];
+    }
+
+    function allowedDoc() {
+      return /databases/$(database)/documents/system/users/allowed/$(request.auth.token.email);
+    }
+
+    function isOperator() {
+      return isSuperAdmin() || (signedIn() && exists(allowedDoc()));
+    }
+
+    function isAdmin() {
+      return isSuperAdmin() || (signedIn() && exists(allowedDoc()) && get(allowedDoc()).data.role == 'admin');
+    }
+
+    // The allow-list itself. A user may read their own entry (the app checks it at login).
+    match /system/users/allowed/{userEmail} {
+      allow read: if isOperator() || (signedIn() && request.auth.token.email == userEmail);
+      allow write: if isAdmin();
+    }
+
+    // Everything else. system/users is excluded so the catch-all can't be used to edit the allow-list
+    // (Firestore ORs matching rules, so a plain {document=**} would let any operator promote themselves).
+    match /{coll}/{docId} {
+      allow read, write: if isOperator() && !(coll == 'system' && docId == 'users');
+    }
+    match /{coll}/{docId}/{rest=**} {
+      allow read, write: if isOperator() && !(coll == 'system' && docId == 'users');
     }
   }
 }
